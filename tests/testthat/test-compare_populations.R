@@ -249,3 +249,31 @@ test_that("print outputs", {
                 "CLEAR vs\\. ERASURE +1157 +1151\\.65 +99\\.54")
 })
 
+
+test_that("pooled reference subnetwork comparison", {
+  out <- compare_populations(pso_net_disc)
+
+  # Reference subnetwork (containing the network reference treatment) pooled
+  ref_studies <- c("IXORA-S", "UNCOVER-1", "UNCOVER-2", "UNCOVER-3")
+  other_studies <- c("CLEAR", "ERASURE", "FEATURE", "FIXTURE", "JUNCTURE")
+  expect_setequal(attr(out$pooled_summary, "ref_studies"), ref_studies)
+
+  # One row per study in the other subnetwork
+  expect_equal(nrow(out$pooled_summary), length(other_studies))
+  expect_setequal(as.character(out$pooled_summary$study), other_studies)
+  expect_named(out$pooled_propensity_scores, out$pooled_summary$comparison, ignore.order = TRUE)
+
+  # Pooled sample size is all reference studies plus the compared study
+  n_study <- table(c(as.character(pso_net_disc$ipd$.study),
+                     rep(as.character(pso_net_disc$agd_arm$.study), pso_net_disc$agd_arm$.sample_size)))
+  expect_equal(out$pooled_summary$original_n,
+               as.vector(sum(n_study[ref_studies]) + n_study[as.character(out$pooled_summary$study)]))
+
+  expect_true(all(out$pooled_summary$ess_percent > 0 & out$pooled_summary$ess_percent <= 100))
+
+  expect_output(print(out), "Pooled subnetwork 1 vs\\. each disconnected study")
+
+  # Not produced for a connected network, or for method = "euclidean"
+  expect_null(compare_populations(pso_net_int)$pooled_summary)
+  expect_null(compare_populations(pso_net_disc, method = "euclidean")$pooled_summary)
+})

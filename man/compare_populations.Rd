@@ -54,6 +54,11 @@ A \code{pop_comp} object, containing a \code{summary} data frame and
 \code{comparison_matrix} matrix of pairwise comparisons.
 When \code{method = "propensity"}, a list \code{propensity_scores} of data frames of
 fitted propensity scores will also be included.
+When \code{method = "propensity"} and the network is disconnected, a
+\code{pooled_summary} data frame is also included, comparing the pooled
+individuals of all studies in the subnetwork containing the network
+reference treatment against each study in the other subnetwork(s), with
+the corresponding fitted propensity scores in \code{pooled_propensity_scores}.
 }
 \description{
 Covariate distributions for studies in the network may be compared by overlap

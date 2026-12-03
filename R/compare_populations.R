@@ -29,6 +29,11 @@
 #'   `comparison_matrix` matrix of pairwise comparisons.
 #'   When `method = "propensity"`, a list `propensity_scores` of data frames of
 #'   fitted propensity scores will also be included.
+#'   When `method = "propensity"` and the network is disconnected, a
+#'   `pooled_summary` data frame is also included, comparing the pooled
+#'   individuals of all studies in the subnetwork containing the network
+#'   reference treatment against each study in the other subnetwork(s), with
+#'   the corresponding fitted propensity scores in `pooled_propensity_scores`.
 #'
 #' @importFrom stats glm model.matrix predict weighted.mean sd var weights
 #' @export
@@ -184,6 +189,13 @@ compare_populations <- function(network,
   }
 
 
+  # Detect subnetworks
+  g <- igraph::as.igraph(network, collapse = FALSE)
+  membership <- igraph::components(g)$membership
+  components <- igraph::as_data_frame(g, what = "edges") %>%
+    dplyr::transmute(.study = .data$.study, component = unname(membership[.data$from])) %>%
+    dplyr::distinct()
+
   if (method == "propensity") {
 
     dat_list <- c(if (has_ipd(network)) split(ipd_covs, ipd_study, drop = TRUE) else NULL,
@@ -255,6 +267,73 @@ compare_populations <- function(network,
       comparison_matrix = sorted_matrix,
       propensity_scores = propensity_scores
     )
+
+    # Disconnected network: pool every study in the subnetwork containing the
+    # network reference treatment, and compare that pooled population with each
+    # study in the other subnetwork(s). Same propensity model and overlap
+    # weights as the pairwise comparisons, with the pooled studies as one group.
+    if (max(membership) > 1) {
+      # Subnetwork of each study, from its treatments (also covers single-arm
+      # studies, which have no edges in the network graph)
+      study_trt <- dplyr::bind_rows(
+        if (has_ipd(network)) dplyr::distinct(network$ipd, .data$.study, .data$.trt) else NULL,
+        if (has_agd_arm(network)) dplyr::distinct(network$agd_arm, .data$.study, .data$.trt) else NULL,
+        if (has_agd_contrast(network)) dplyr::distinct(network$agd_contrast, .data$.study, .data$.trt) else NULL
+      )
+      study_comp <- tapply(unname(membership[as.character(study_trt$.trt)]),
+                           as.character(study_trt$.study), function(x) x[1])
+
+      ref_trt <- as.character(levels(network$treatments)[1])
+      ref_comp <- unname(membership[ref_trt])
+      ref_studies <- intersect(as.character(studies), names(study_comp)[study_comp == ref_comp])
+      other_studies <- intersect(as.character(studies), names(study_comp)[study_comp != ref_comp])
+
+      dat_ref <- dplyr::bind_rows(dat_list[ref_studies])
+      n_ref <- nrow(dat_ref)
+
+      pooled_propensity_scores <- list()
+      pooled_rows <- vector("list", length(other_studies))
+
+      for (k in seq_along(other_studies)) {
+        s1 <- other_studies[k]
+
+        combined_df <- rbind(
+          cbind(dat_list[[s1]], study_indicator = 1L),
+          cbind(dat_ref, study_indicator = 0L)
+        )
+
+        model <- stats::glm(study_indicator ~ ., data = combined_df, family = "binomial")
+
+        # As above, predict at equal odds of being from either group
+        ps <- plogis(stats::predict(model, type = "link") - log(nrow(dat_list[[s1]])) + log(n_ref))
+
+        combined_df$propensity_score <- ps
+        combined_df$overlap_weight <- ifelse(combined_df$study_indicator == 1L, 1 - ps, ps)
+
+        w <- combined_df$overlap_weight
+        ess <- sum(w)^2 / sum(w^2)
+
+        pair_name <- paste0(s1, " vs. pooled subnetwork ", ref_comp)
+        pooled_propensity_scores[[pair_name]] <- combined_df
+
+        pooled_rows[[k]] <- dplyr::tibble(
+          comparison = pair_name,
+          study = factor(s1, levels = levels(studies)),
+          subnetwork = unname(study_comp[s1]),
+          original_n = nrow(combined_df),
+          ess = ess,
+          ess_percent = ess / nrow(combined_df) * 100
+        )
+      }
+
+      pooled_summary <- dplyr::bind_rows(pooled_rows)
+      pooled_summary <- pooled_summary[order(pooled_summary$ess_percent, decreasing = TRUE), ]
+      attr(pooled_summary, "ref_subnetwork") <- ref_comp
+      attr(pooled_summary, "ref_studies") <- ref_studies
+
+      out$pooled_summary <- pooled_summary
+      out$pooled_propensity_scores <- pooled_propensity_scores
+    }
 
   } else if (method == "euclidean") {
 
@@ -360,13 +439,6 @@ compare_populations <- function(network,
     out <- list(summary = summary_df,
                 comparison_matrix = dist_matrix)
   }
-
-  # Detect subnetworks
-  g <- igraph::as.igraph(network, collapse = FALSE)
-  membership <- igraph::components(g)$membership
-  components <- igraph::as_data_frame(g, what = "edges") %>%
-    dplyr::transmute(.study = .data$.study, component = unname(membership[.data$from])) %>%
-    dplyr::distinct()
 
   # Common outputs
   out$components <- components
@@ -478,6 +550,27 @@ print.pop_comp <- function(x,
     }
   } else {
     print(mat)
+  }
+
+  if (!is.null(x$pooled_summary)) {
+    cat("\n")
+    ref_comp <- attr(x$pooled_summary, "ref_subnetwork")
+    sec_header(glue::glue("Pooled subnetwork {ref_comp} vs. each disconnected study"))
+    cglue(subtle(glue::glue("Studies pooled in subnetwork {ref_comp} (contains the network reference treatment): ",
+                            "{glue::glue_collapse(attr(x$pooled_summary, 'ref_studies'), sep = ', ')}.")))
+
+    p_sum <- x$pooled_summary
+    if (order == "decreasing") {
+      p_sum <- dplyr::arrange(p_sum, dplyr::desc(.data$ess_percent))
+    } else {
+      p_sum <- dplyr::arrange(p_sum, .data$ess_percent)
+    }
+    if (max(p_sum$subnetwork) <= 2) p_sum <- dplyr::select(p_sum, -"subnetwork")
+    p_sum <- dplyr::mutate(p_sum, dplyr::across(c("ess", "ess_percent"), ~round(., digits))) %>%
+      dplyr::select(-"study") %>%
+      as.data.frame()
+    names(p_sum)[names(p_sum) == "comparison"] <- ""
+    print(p_sum, row.names = FALSE)
   }
 
   invisible(x)
